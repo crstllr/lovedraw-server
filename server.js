@@ -1,10 +1,13 @@
 const express = require("express");
+const { Pool } = require("pg");
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
 
-// Temporary storage: lost when the server restarts or sleeps
-const rooms = new Map(); // code -> { members: [deviceId, ...] }
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+});
 
 const CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 function makeCode() {
@@ -18,43 +21,86 @@ function makeCode() {
 app.get("/", (req, res) => res.send("LoveDraw server is running"));
 
 // Create a room
-app.post("/rooms", (req, res) => {
+app.post("/rooms", async (req, res) => {
   const { deviceId } = req.body || {};
   if (!deviceId) return res.status(400).json({ error: "deviceId required" });
 
-  let code;
-  do {
-    code = makeCode();
-  } while (rooms.has(code));
-
-  rooms.set(code, { members: [deviceId] });
-  res.json({ code });
+  try {
+    for (let i = 0; i < 5; i++) {
+      const code = makeCode();
+      const r = await pool.query(
+        "INSERT INTO rooms (code) VALUES ($1) ON CONFLICT DO NOTHING RETURNING code",
+        [code]
+      );
+      if (r.rowCount === 1) {
+        await pool.query(
+          "INSERT INTO members (room_code, device_id) VALUES ($1, $2)",
+          [code, deviceId]
+        );
+        return res.json({ code });
+      }
+    }
+    res.status(500).json({ error: "Could not create room, try again" });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Server error" });
+  }
 });
 
 // Join a room
-app.post("/rooms/:code/join", (req, res) => {
+app.post("/rooms/:code/join", async (req, res) => {
   const { deviceId } = req.body || {};
-  const room = rooms.get(req.params.code.toUpperCase());
+  const code = req.params.code.toUpperCase();
   if (!deviceId) return res.status(400).json({ error: "deviceId required" });
-  if (!room) return res.status(404).json({ error: "Room not found" });
 
-  if (!room.members.includes(deviceId)) {
-    if (room.members.length >= 2) {
-      return res.status(403).json({ error: "Room is already full" });
+  try {
+    const room = await pool.query("SELECT 1 FROM rooms WHERE code = $1", [code]);
+    if (room.rowCount === 0) {
+      return res.status(404).json({ error: "Room not found" });
     }
-    room.members.push(deviceId);
+
+    const members = await pool.query(
+      "SELECT device_id FROM members WHERE room_code = $1",
+      [code]
+    );
+    const ids = members.rows.map((m) => m.device_id);
+
+    if (!ids.includes(deviceId)) {
+      if (ids.length >= 2) {
+        return res.status(403).json({ error: "Room is already full" });
+      }
+      await pool.query(
+        "INSERT INTO members (room_code, device_id) VALUES ($1, $2)",
+        [code, deviceId]
+      );
+      ids.push(deviceId);
+    }
+    res.json({ ok: true, memberCount: ids.length });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Server error" });
   }
-  res.json({ ok: true, memberCount: room.members.length });
 });
 
 // Room status
-app.get("/rooms/:code", (req, res) => {
-  const room = rooms.get(req.params.code.toUpperCase());
+app.get("/rooms/:code", async (req, res) => {
+  const code = req.params.code.toUpperCase();
   const deviceId = req.query.deviceId;
-  if (!room || !room.members.includes(deviceId)) {
-    return res.status(404).json({ error: "Room not found" });
+
+  try {
+    const members = await pool.query(
+      "SELECT device_id FROM members WHERE room_code = $1",
+      [code]
+    );
+    const ids = members.rows.map((m) => m.device_id);
+    if (!ids.includes(deviceId)) {
+      return res.status(404).json({ error: "Room not found" });
+    }
+    res.json({ memberCount: ids.length });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Server error" });
   }
-  res.json({ memberCount: room.members.length });
 });
 
 const PORT = process.env.PORT || 3000;
